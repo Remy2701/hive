@@ -59,6 +59,9 @@ type DispatcherState(message) {
       WithTimer(process.Subject(WorkerInternalMessage(message))),
     ),
     message_queue: deque.Deque(QueueMessage(message)),
+    monitors: List(
+      #(process.Subject(WorkerInternalMessage(message)), process.Monitor),
+    ),
     size: Int,
   )
 }
@@ -91,6 +94,9 @@ pub opaque type DispatcherMessage(message) {
   DispatcherWorkerStopped(
     worker: process.Subject(WorkerInternalMessage(message)),
   )
+  /// Notify the dispatcher that a monitored process went down. Treated as the worker stopping if
+  /// it is still tracked.
+  DispatcherProcessDown(down: process.Down)
   /// Notify the dispatcher that a worker has been idle for too long and should be stopped.
   DispatcherFreeWorker(worker: process.Subject(WorkerInternalMessage(message)))
   /// Notify the dispatcher that a worker has failed to process a message within the given timeout 
@@ -123,9 +129,15 @@ fn dispatcher(
       free_workers: deque.new(),
       busy_workers: [],
       message_queue: deque.new(),
+      monitors: [],
       size: 0,
     )
     |> actor.initialised()
+    |> actor.selecting(
+      process.new_selector()
+      |> process.select(subject)
+      |> process.select_monitors(DispatcherProcessDown),
+    )
     |> Ok
   })
   |> fn(dispatcher) {
@@ -293,10 +305,18 @@ fn dispatcher(
 
                 case response {
                   Ok(worker) -> {
+                    let monitors = case process.subject_owner(worker.data) {
+                      Ok(pid) -> [
+                        #(worker.data, process.monitor(pid)),
+                        ..state.monitors
+                      ]
+                      Error(_) -> state.monitors
+                    }
                     let state =
                       DispatcherState(
                         ..state,
                         free_workers: state.free_workers,
+                        monitors: monitors,
                         size: state.size + 1,
                       )
                     emit_event(WorkerCreated(
@@ -362,27 +382,62 @@ fn dispatcher(
         )
       }
       DispatcherWorkerStopped(worker) -> {
-        // A worker has stopped. Remove it from the pool and notify the event receiver.
-        emit_event(WorkerStopped(
-          state.size - 1,
-          deque.length(state.free_workers),
-          builder.size,
-        ))
+        // A worker has stopped. Remove it from the pool and notify the event receiver. The worker
+        // can be reported both by itself and by its monitor, so only the first report counts.
+        case list.key_pop(state.monitors, worker) {
+          Error(_) -> actor.continue(state)
+          Ok(#(monitor, monitors)) -> {
+            process.demonitor_process(monitor)
 
-        let busy_workers = unassign_worker(state.busy_workers, worker)
+            let free_workers =
+              deque.to_list(state.free_workers)
+              |> list.filter(fn(w) {
+                case w.subject == worker {
+                  False -> True
+                  True -> {
+                    option.map(w.timeout_timer, process.cancel_timer)
+                    False
+                  }
+                }
+              })
+              |> deque.from_list
 
-        option.map(builder.queue, fn(_) {
-          process.send(state.subject, DispatchQueue)
-        })
+            emit_event(WorkerStopped(
+              state.size - 1,
+              deque.length(free_workers),
+              builder.size,
+            ))
 
-        actor.continue(
-          DispatcherState(
-            ..state,
-            busy_workers: busy_workers,
-            size: state.size - 1,
-          ),
-        )
+            let busy_workers = unassign_worker(state.busy_workers, worker)
+
+            option.map(builder.queue, fn(_) {
+              process.send(state.subject, DispatchQueue)
+            })
+
+            actor.continue(
+              DispatcherState(
+                ..state,
+                free_workers: free_workers,
+                busy_workers: busy_workers,
+                monitors: monitors,
+                size: state.size - 1,
+              ),
+            )
+          }
+        }
       }
+      DispatcherProcessDown(process.ProcessDown(pid:, ..)) -> {
+        // A worker went down without reporting (e.g. it crashed). Treat it as a stopped worker.
+        list.each(state.monitors, fn(entry) {
+          case process.subject_owner(entry.0) {
+            Ok(owner) if owner == pid ->
+              process.send(state.subject, DispatcherWorkerStopped(entry.0))
+            _ -> Nil
+          }
+        })
+        actor.continue(state)
+      }
+      DispatcherProcessDown(_) -> actor.continue(state)
       DispatcherFreeWorker(worker:) -> {
         // A worker has been idle for too long and should be stopped.
         let workers =
