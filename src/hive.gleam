@@ -191,164 +191,170 @@ fn dispatcher(
       })
     }
 
-    case message {
-      DispatcherSchedule(receiver:, message:) -> {
-        // Pop based on the strategy.
-        let pop_res = case builder.strategy {
-          FirstInFirstOut -> deque.pop_front(state.free_workers)
-          LastInFirstOut -> deque.pop_back(state.free_workers)
-          OldestInFirstOut -> {
-            let workers =
-              deque.to_list(state.free_workers)
-              |> list.sort(fn(a, b) { timestamp.compare(a.age, b.age) })
-              |> deque.from_list
+    // Helper function to schedule a message, either a new one or one taken from the queue. It
+    // assigns it to a free worker, starts a new worker, queues it or rejects it.
+    let schedule = fn(
+      state: DispatcherState(message),
+      receiver: option.Option(process.Subject(Result(Nil, SchedulingError))),
+      message: DispatchMessage(message),
+    ) {
+      // Pop based on the strategy.
+      let pop_res = case builder.strategy {
+        FirstInFirstOut -> deque.pop_front(state.free_workers)
+        LastInFirstOut -> deque.pop_back(state.free_workers)
+        OldestInFirstOut -> {
+          let workers =
+            deque.to_list(state.free_workers)
+            |> list.sort(fn(a, b) { timestamp.compare(a.age, b.age) })
+            |> deque.from_list
 
-            deque.pop_front(workers)
-          }
+          deque.pop_front(workers)
         }
+      }
 
-        case pop_res {
-          Ok(#(worker, workers)) -> {
-            // Free worker found
-            option.map(worker.timeout_timer, process.cancel_timer)
+      case pop_res {
+        Ok(#(worker, workers)) -> {
+          // Free worker found
+          option.map(worker.timeout_timer, process.cancel_timer)
 
-            DispatcherState(..state, free_workers: workers)
-            |> assign_work(
-              worker.subject,
-              case message {
-                NewMessage(message:) -> message
-                FromQueue(message:) -> message.message
-              },
-              receiver,
-            )
-            |> actor.continue()
-          }
-          Error(_) -> {
-            // No free worker found, check if we can create a new one
-            case int.compare(state.size, builder.size) {
-              order.Gt | order.Eq -> {
-                case builder.queue {
-                  option.Some(queue_builder) -> {
-                    case
-                      int.compare(
-                        deque.length(state.message_queue),
-                        queue_builder.size,
-                      )
-                    {
-                      order.Gt | order.Eq -> {
-                        // Pool has reached max capacity, cannot accept new messages
-                        option.map(receiver, process.send(
-                          _,
-                          Error(CapacityExceeded),
-                        ))
-                        actor.continue(state)
-                      }
-                      order.Lt -> {
-                        let timeout = case message {
-                          NewMessage(_) -> queue_builder.timeout
-                          FromQueue(message:) ->
-                            option.map(message.timeout_after, fn(timeout_after) {
-                              timestamp.system_time()
-                              |> timestamp.difference(timeout_after)
-                              |> duration.to_milliseconds
-                            })
-                        }
-                        let timer =
-                          option.map(timeout, fn(timeout) {
-                            let timer =
-                              state.subject
-                              |> process.send_after(timeout, TimeoutMessage)
-
-                            #(
-                              timer,
-                              timestamp.system_time()
-                                |> timestamp.add(duration.milliseconds(timeout)),
-                            )
-                          })
-
-                        option.map(receiver, process.send(_, Ok(Nil)))
-
-                        actor.continue(
-                          DispatcherState(
-                            ..state,
-                            message_queue: state.message_queue
-                              |> deque.push_back(QueueMessage(
-                                message: case message {
-                                  NewMessage(message:) -> message
-                                  FromQueue(message:) -> message.message
-                                },
-                                timeout_after: option.map(timer, pair.second),
-                                timer: option.map(timer, pair.first),
-                              )),
-                          ),
-                        )
-                      }
+          DispatcherState(..state, free_workers: workers)
+          |> assign_work(
+            worker.subject,
+            case message {
+              NewMessage(message:) -> message
+              FromQueue(message:) -> message.message
+            },
+            receiver,
+          )
+          |> actor.continue()
+        }
+        Error(_) -> {
+          // No free worker found, check if we can create a new one
+          case int.compare(state.size, builder.size) {
+            order.Gt | order.Eq -> {
+              case builder.queue {
+                option.Some(queue_builder) -> {
+                  case
+                    int.compare(
+                      deque.length(state.message_queue),
+                      queue_builder.size,
+                    )
+                  {
+                    order.Gt | order.Eq -> {
+                      // Pool has reached max capacity, cannot accept new messages
+                      option.map(receiver, process.send(
+                        _,
+                        Error(CapacityExceeded),
+                      ))
+                      actor.continue(state)
                     }
-                  }
-                  option.None -> {
-                    // Pool has reached max capacity, cannot accept new messages
-                    option.map(receiver, process.send(
-                      _,
-                      Error(CapacityExceeded),
-                    ))
-                    actor.continue(state)
+                    order.Lt -> {
+                      let timeout = case message {
+                        NewMessage(_) -> queue_builder.timeout
+                        FromQueue(message:) ->
+                          option.map(message.timeout_after, fn(timeout_after) {
+                            timestamp.system_time()
+                            |> timestamp.difference(timeout_after)
+                            |> duration.to_milliseconds
+                          })
+                      }
+                      let timer =
+                        option.map(timeout, fn(timeout) {
+                          let timer =
+                            state.subject
+                            |> process.send_after(timeout, TimeoutMessage)
+
+                          #(
+                            timer,
+                            timestamp.system_time()
+                              |> timestamp.add(duration.milliseconds(timeout)),
+                          )
+                        })
+
+                      option.map(receiver, process.send(_, Ok(Nil)))
+
+                      actor.continue(
+                        DispatcherState(
+                          ..state,
+                          message_queue: state.message_queue
+                            |> deque.push_back(QueueMessage(
+                              message: case message {
+                                NewMessage(message:) -> message
+                                FromQueue(message:) -> message.message
+                              },
+                              timeout_after: option.map(timer, pair.second),
+                              timer: option.map(timer, pair.first),
+                            )),
+                        ),
+                      )
+                    }
                   }
                 }
+                option.None -> {
+                  // Pool has reached max capacity, cannot accept new messages
+                  option.map(receiver, process.send(_, Error(CapacityExceeded)))
+                  actor.continue(state)
+                }
               }
-              _ -> {
-                // Start a new worker.
-                let response =
-                  factory.start_child(
-                    factory.get_by_name(factory_name),
-                    state.subject,
-                  )
+            }
+            _ -> {
+              // Start a new worker.
+              let response =
+                factory.start_child(
+                  factory.get_by_name(factory_name),
+                  state.subject,
+                )
 
-                case response {
-                  Ok(worker) -> {
-                    let monitors = case process.subject_owner(worker.data) {
-                      Ok(pid) -> [
-                        #(worker.data, process.monitor(pid)),
-                        ..state.monitors
-                      ]
-                      Error(_) -> state.monitors
-                    }
-                    let state =
-                      DispatcherState(
-                        ..state,
-                        free_workers: state.free_workers,
-                        monitors: monitors,
-                        size: state.size + 1,
-                      )
-                    emit_event(WorkerCreated(
-                      state.size,
-                      deque.length(state.free_workers) + 1,
-                      builder.size,
-                    ))
-
-                    state
-                    |> assign_work(
-                      worker.data,
-                      case message {
-                        NewMessage(message:) -> message
-                        FromQueue(message:) -> message.message
-                      },
-                      receiver,
+              case response {
+                Ok(worker) -> {
+                  let monitors = case process.subject_owner(worker.data) {
+                    Ok(pid) -> [
+                      #(worker.data, process.monitor(pid)),
+                      ..state.monitors
+                    ]
+                    Error(_) -> state.monitors
+                  }
+                  let state =
+                    DispatcherState(
+                      ..state,
+                      free_workers: state.free_workers,
+                      monitors: monitors,
+                      size: state.size + 1,
                     )
-                    |> actor.continue()
-                  }
-                  Error(error) -> {
-                    option.map(receiver, process.send(
-                      _,
-                      Error(FailedToStartWorker(error)),
-                    ))
-                    actor.continue(state)
-                  }
+                  emit_event(WorkerCreated(
+                    state.size,
+                    deque.length(state.free_workers) + 1,
+                    builder.size,
+                  ))
+
+                  state
+                  |> assign_work(
+                    worker.data,
+                    case message {
+                      NewMessage(message:) -> message
+                      FromQueue(message:) -> message.message
+                    },
+                    receiver,
+                  )
+                  |> actor.continue()
+                }
+                Error(error) -> {
+                  option.map(receiver, process.send(
+                    _,
+                    Error(FailedToStartWorker(error)),
+                  ))
+                  actor.continue(state)
                 }
               }
             }
           }
         }
       }
+    }
+
+    case message {
+      DispatcherSchedule(receiver:, message:) ->
+        schedule(state, receiver, message)
       DispatcherWorkerReady(worker:) -> {
         // Worker has finished processing a message and is now free to process another one.
         let timer =
@@ -481,21 +487,28 @@ fn dispatcher(
       DispatchQueue -> {
         case builder.queue {
           option.Some(queue_builder) -> {
-            let res = case queue_builder.strategy {
-              queue.LastInFirstOut -> deque.pop_back(state.message_queue)
-              queue.FirstInFirstOut -> deque.pop_front(state.message_queue)
+            // Only take a message out of the queue if it can be handled right away, otherwise it 
+            // would be re-queued behind the messages that were queued in the meantime (or dropped 
+            // if the queue is full again).
+            let can_handle =
+              !deque.is_empty(state.free_workers) || state.size < builder.size
+
+            let res = case can_handle, queue_builder.strategy {
+              False, _ -> Error(Nil)
+              True, queue.LastInFirstOut -> deque.pop_back(state.message_queue)
+              True, queue.FirstInFirstOut ->
+                deque.pop_front(state.message_queue)
             }
 
             case res {
               Ok(#(message, queue)) -> {
                 option.map(message.timer, process.cancel_timer)
 
-                process.send(
-                  state.subject,
-                  DispatcherSchedule(option.None, FromQueue(message)),
+                schedule(
+                  DispatcherState(..state, message_queue: queue),
+                  option.None,
+                  FromQueue(message),
                 )
-
-                actor.continue(DispatcherState(..state, message_queue: queue))
               }
               Error(_) -> actor.continue(state)
             }
